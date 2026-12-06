@@ -14,7 +14,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -32,10 +32,10 @@ jobs:
         if: always()
         run: scripts/ci/annotate.sh build.log
 
-      - name: Unit tests
+      - name: Unit tests (release, so the odometry simulation runs at real speed)
         run: |
           set -o pipefail
-          swift test --skip-build 2>&1 | tee test.log
+          scripts/test.sh 2>&1 | tee test.log
       - name: Report test failures
         if: always()
         run: scripts/ci/annotate.sh test.log
@@ -55,7 +55,7 @@ jobs:
           build/l2probe --help
 
       - name: Upload app
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: L2Viewer-${{ github.sha }}
           path: |

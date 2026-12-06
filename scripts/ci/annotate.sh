@@ -17,3 +17,4 @@ while IFS= read -r line; do
   rel="${file#"$ROOT"}"
   echo "::$kind file=$rel,line=$lineno${col:+,col=$col}::$msg"
 done
+exit 0

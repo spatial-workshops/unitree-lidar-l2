@@ -273,6 +273,21 @@ extension LidarPointPacket {
     /// Frame: origin at the centre of the bottom mounting surface, +X opposite the cable
     /// outlet, +Z up.
     public func appendPoints(to out: inout [LidarPoint], rangeMin userMin: Float = 0, rangeMax userMax: Float = 100) {
+        forEachPoint(rangeMin: userMin, rangeMax: userMax) { point, _ in out.append(point) }
+    }
+
+    /// Appends points with absolute lidar timestamps (packet stamp + per-sample time step),
+    /// as needed for motion correction.
+    public func appendTimedPoints(to out: inout [TimedPoint], rangeMin userMin: Float = 0, rangeMax userMax: Float = 100) {
+        let t0 = info.timestamp
+        forEachPoint(rangeMin: userMin, rangeMax: userMax) { point, dt in
+            out.append(TimedPoint(point: point, time: t0 + Double(dt)))
+        }
+    }
+
+    /// Calls `body` with each valid point and its time offset (seconds) from the packet stamp.
+    @inline(__always)
+    func forEachPoint(rangeMin userMin: Float, rangeMax userMax: Float, _ body: (LidarPoint, Float) -> Void) {
         let c = calibration
         let sinBeta = sin(c.betaAngle), cosBeta = cos(c.betaAngle)
         let sinXi = sin(c.xiAngle), cosXi = cos(c.xiAngle)
@@ -289,6 +304,7 @@ extension LidarPointPacket {
                 alpha += angleIncrement
                 theta += comHorizontalAngleStep
             }
+            let dt = Float(j) * timeIncrement
             let raw = ranges[j]
             if raw < 1 { continue }
             let range = c.rangeScale * (Float(raw) + c.rangeBias)
@@ -302,11 +318,11 @@ extension LidarPointPacket {
             let b = cosAlpha * cosXi * range
             let cz = (sinBetaSinXi + cosBetaCosXi * sinAlpha) * range
 
-            out.append(LidarPoint(
+            body(LidarPoint(
                 x: cosTheta * a - sinTheta * b,
                 y: sinTheta * a + cosTheta * b,
                 z: cz + c.aAxisDist,
-                intensity: Float(intensities[j])))
+                intensity: Float(intensities[j])), dt)
         }
     }
 
