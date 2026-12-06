@@ -1,0 +1,64 @@
+name: macOS build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+      - name: Build (debug, all targets)
+        run: |
+          set -o pipefail
+          swift build --build-tests 2>&1 | tee build.log
+      - name: Report build diagnostics
+        if: always()
+        run: scripts/ci/annotate.sh build.log
+
+      - name: Unit tests
+        run: |
+          set -o pipefail
+          swift test --skip-build 2>&1 | tee test.log
+      - name: Report test failures
+        if: always()
+        run: scripts/ci/annotate.sh test.log
+
+      - name: Build app bundle (release)
+        run: |
+          set -o pipefail
+          scripts/build.sh release 2>&1 | tee release.log
+      - name: Report release diagnostics
+        if: always()
+        run: scripts/ci/annotate.sh release.log
+
+      - name: Smoke-test the app bundle
+        run: |
+          plutil -lint build/L2Viewer.app/Contents/Info.plist
+          codesign --verify --verbose build/L2Viewer.app
+          build/l2probe --help
+
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: L2Viewer-${{ github.sha }}
+          path: |
+            build/L2Viewer.app
+            build/l2probe
+          retention-days: 14
