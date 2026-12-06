@@ -34,6 +34,24 @@ final class PointCloudStore: @unchecked Sendable {
         }
     }
 
+    private var trajectory: [SIMD3<Float>] = []
+    private var trajectoryRevision = 0
+
+    /// Sensor path to draw (empty hides it).
+    func setTrajectory(_ path: [SIMD3<Float>]) {
+        lock.withLock {
+            trajectory = path
+            trajectoryRevision += 1
+        }
+    }
+
+    func trajectory(ifNewerThan seen: Int) -> (path: [SIMD3<Float>], revision: Int)? {
+        lock.withLock {
+            guard trajectoryRevision != seen else { return nil }
+            return (trajectory, trajectoryRevision)
+        }
+    }
+
     struct Snapshot {
         var points: [LidarPoint]
         var revision: Int

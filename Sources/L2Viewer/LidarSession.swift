@@ -15,6 +15,12 @@ final class LidarSession {
         case failed(String)
     }
 
+    enum ScanMode: String, CaseIterable, Identifiable {
+        case still = "Static"
+        case handheld = "Handheld"
+        var id: String { rawValue }
+    }
+
     enum DisplaySource: String, CaseIterable, Identifiable {
         case live = "Live"
         case scan = "Scan"
@@ -39,8 +45,20 @@ final class LidarSession {
     private(set) var lastError: String?
 
     // Scanning.
+    var scanMode: ScanMode = .still {
+        didSet {
+            if scanMode == .handheld, scanDuration < 30 { scanDuration = 60 }
+            if scanMode == .still, scanDuration > 60 { scanDuration = 10 }
+        }
+    }
     var scanDuration: Double = 10
+    /// Handheld: use the gyro for prediction / deskewing (off = lidar-only ICP, for comparison).
+    var handheldUsesIMU = true
     private(set) var isScanning = false
+    /// Handheld: remaining frames are being processed after the scan stopped.
+    private(set) var isFinishing = false
+    private(set) var handheldStatus: HandheldOdometry.Status?
+    private(set) var scanTrajectory: [SIMD3<Float>] = []
     private(set) var scanProgress: Double = 0
     private(set) var scanPointCount = 0
     private(set) var scan: PointCloud?
@@ -69,6 +87,10 @@ final class LidarSession {
     @ObservationIgnored private var connectedAt = Date()
     @ObservationIgnored private var scanStartedAt = Date()
     @ObservationIgnored private var lastNudge = Date()
+    @ObservationIgnored private var mapper: HandheldMapper?
+    @ObservationIgnored private var lastPreviewAt = Date.distantPast
+    @ObservationIgnored private var lastColorRangeAt = Date.distantPast
+    @ObservationIgnored private var hasFitHandheld = false
     @ObservationIgnored private var lastRateSample: (time: Date, packets: Int, points: Int)?
 
     init() {
@@ -147,23 +169,79 @@ final class LidarSession {
     // MARK: Scanning
 
     func startScan() {
-        guard isConnected, !isScanning else { return }
-        capture.beginScan()
-        isScanning = true
+        guard isConnected, !isScanning, !isFinishing else { return }
         scanProgress = 0
         scanPointCount = 0
         scanStartedAt = Date()
+        switch scanMode {
+        case .still:
+            capture.beginScan()
+            isScanning = true
+        case .handheld:
+            var config = HandheldOdometry.Config()
+            config.maxRange = Float(maxRange)
+            config.useIMU = handheldUsesIMU
+            let mapper = HandheldMapper(config: config)
+            self.mapper = mapper
+            capture.setTap { packet in mapper.ingest(packet) }
+            isScanning = true
+            handheldStatus = HandheldOdometry.Status()
+            hasFitHandheld = false
+            lastPreviewAt = .distantPast
+            lastColorRangeAt = .distantPast
+            scan = nil
+            scanTrajectory = []
+            scanName = "Handheld scan (recording)"
+            displaySource = .scan
+        }
     }
 
     func finishScan() {
         guard isScanning else { return }
+        isScanning = false
+        if let mapper {
+            capture.setTap(nil)
+            self.mapper = nil
+            isFinishing = true
+            let started = scanStartedAt
+            mapper.finish { [weak self] result in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.isFinishing = false
+                    self.handheldStatus = result.status
+                    self.scan = result.cloud
+                    self.scanTrajectory = result.trajectory
+                    self.scanName = "Handheld \(Self.timeFormatter.string(from: started))"
+                    self.displaySource = .scan
+                }
+            }
+            return
+        }
         let points = capture.endScan()
         let elapsed = Date().timeIntervalSince(scanStartedAt)
-        isScanning = false
         scanProgress = 1
         scan = PointCloud(points: points, capturedAt: scanStartedAt, duration: elapsed)
+        scanTrajectory = []
         scanName = "Scan \(Self.timeFormatter.string(from: scanStartedAt))"
         displaySource = .scan // didSet refreshes the display and frames the cloud
+    }
+
+    /// Handheld: push the in-progress map and trajectory to the viewer.
+    private func updateHandheldPreview(now: Date) {
+        guard let mapper else { return }
+        let snap = mapper.snapshot()
+        handheldStatus = snap.status
+        scanPointCount = snap.status.outputPoints
+        guard displaySource == .scan, now.timeIntervalSince(lastPreviewAt) > 0.4 else { return }
+        lastPreviewAt = now
+        let preview = mapper.previewPoints(maxPoints: 1_500_000)
+        let fit = !hasFitHandheld && preview.count > 20_000
+        if fit { hasFitHandheld = true }
+        let recolor = now.timeIntervalSince(lastColorRangeAt) > 2
+        if recolor { lastColorRangeAt = now }
+        store.replace(preview, fitView: fit, updateColorRanges: recolor)
+        store.setTrajectory(snap.trajectory)
+        displayedPointCount = preview.count
     }
 
     // MARK: Files
@@ -171,6 +249,7 @@ final class LidarSession {
     func loadDemo() {
         disconnect()
         connectionState = .disconnected
+        scanTrajectory = []
         scan = DemoScene.makeRoom()
         scanName = "Demo room (synthetic)"
         displaySource = .scan
@@ -184,11 +263,29 @@ final class LidarSession {
         do {
             var cloud = try PLY.read(from: url)
             cloud.duration = 0
+            scanTrajectory = []
             scan = cloud
             scanName = url.lastPathComponent
             displaySource = .scan
         } catch {
             presentError("Could not open \(url.lastPathComponent)", error)
+        }
+    }
+
+    func exportTrajectory() {
+        guard !scanTrajectory.isEmpty else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.commaSeparatedText]
+        panel.nameFieldStringValue = "L2-trajectory-\(Self.fileTimeFormatter.string(from: scan?.capturedAt ?? Date())).csv"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        var csv = "frame,x,y,z\n"
+        for (i, p) in scanTrajectory.enumerated() {
+            csv += "\(i),\(p.x),\(p.y),\(p.z)\n"
+        }
+        do {
+            try csv.write(to: url, atomically: true, encoding: .utf8)
+        } catch {
+            presentError("Could not save the trajectory", error)
         }
     }
 
@@ -212,10 +309,17 @@ final class LidarSession {
     private func refreshDisplay(fit: Bool) {
         switch displaySource {
         case .scan:
+            if mapper != nil { // handheld recording: the preview timer fills the view
+                lastPreviewAt = .distantPast
+                hasFitHandheld = !fit
+                return
+            }
             let points = scan?.points ?? []
             store.replace(points, fitView: fit)
+            store.setTrajectory(scanTrajectory)
             displayedPointCount = points.count
         case .live:
+            store.setTrajectory([])
             liveRevision = -1
             hasFitLive = !fit
             pullLive()
@@ -274,10 +378,13 @@ final class LidarSession {
             connection?.requestVersion()
         }
 
+        if isScanning, mapper != nil {
+            updateHandheldPreview(now: now)
+        }
         if isScanning {
             let elapsed = now.timeIntervalSince(scanStartedAt)
             scanProgress = min(elapsed / scanDuration, 1)
-            scanPointCount = capture.scanPointCount
+            if mapper == nil { scanPointCount = capture.scanPointCount }
             if elapsed >= scanDuration { finishScan() }
         }
 

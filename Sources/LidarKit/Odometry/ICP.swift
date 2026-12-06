@@ -95,7 +95,9 @@ enum ICP {
     /// Solves the symmetric positive-definite 6x6 system H x = b (Cholesky, lightly damped).
     static func solve6(_ H: [Double], _ b: [Double]) -> [Double]? {
         var L = [Double](repeating: 0, count: 36)
-        let damping = 1e-9 * (0..<6).map { H[$0 * 7] }.reduce(0, +) + 1e-12
+        var trace: Double = 0
+        for i in 0..<6 { trace += H[i * 7] }
+        let damping: Double = 1e-9 * trace + 1e-12
         for i in 0..<6 {
             for j in 0...i {
                 var sum = H[i * 6 + j] + (i == j ? damping : 0)

@@ -8,6 +8,7 @@ struct RenderSettings: Equatable {
     var pointSize: Float = 2
     var showGrid = true
     var showAxes = true
+    var showTrajectory = true
     var background = SIMD3<Double>(0.06, 0.06, 0.08)
 }
 
@@ -45,6 +46,9 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
     private var gridBuffer: MTLBuffer?
     private var gridVertexCount = 0
     private var axesBuffer: MTLBuffer?
+    private var trajectoryBuffer: MTLBuffer?
+    private var trajectoryVertexCount = 0
+    private var seenTrajectoryRevision = -1
 
     init?(view: MTKView, store: PointCloudStore) {
         guard let device = view.device ?? MTLCreateSystemDefaultDevice(),
@@ -157,12 +161,41 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
         }
     }
 
+    private func uploadTrajectoryIfNeeded() {
+        guard let traj = store.trajectory(ifNewerThan: seenTrajectoryRevision) else { return }
+        seenTrajectoryRevision = traj.revision
+        guard traj.path.count >= 1 else {
+            trajectoryBuffer = nil
+            trajectoryVertexCount = 0
+            return
+        }
+        let color = SIMD4<Float>(1, 0.85, 0.1, 1)
+        var verts = [LineVertex]()
+        verts.reserveCapacity(traj.path.count * 2 + 6)
+        for i in 1..<max(traj.path.count, 1) {
+            verts.append(LineVertex(position: SIMD4(traj.path[i - 1], 1), color: color))
+            verts.append(LineVertex(position: SIMD4(traj.path[i], 1), color: color))
+        }
+        // Small cross at the current sensor position.
+        let p = traj.path[traj.path.count - 1], s: Float = 0.1
+        let marker = SIMD4<Float>(1, 1, 1, 1)
+        for axis in 0..<3 {
+            var d = SIMD3<Float>(repeating: 0)
+            d[axis] = s
+            verts.append(LineVertex(position: SIMD4(p - d, 1), color: marker))
+            verts.append(LineVertex(position: SIMD4(p + d, 1), color: marker))
+        }
+        trajectoryVertexCount = verts.count
+        trajectoryBuffer = device.makeBuffer(bytes: verts, length: verts.count * MemoryLayout<LineVertex>.stride)
+    }
+
     // MARK: MTKViewDelegate
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
         uploadIfNeeded()
+        uploadTrajectoryIfNeeded()
 
         let bg = settings.background
         view.clearColor = MTLClearColor(red: bg.x, green: bg.y, blue: bg.z, alpha: 1)
@@ -202,6 +235,10 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
         if settings.showAxes, let axesBuffer {
             encoder.setVertexBuffer(axesBuffer, offset: 0, index: 0)
             encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: 6)
+        }
+        if settings.showTrajectory, trajectoryVertexCount > 0, let trajectoryBuffer {
+            encoder.setVertexBuffer(trajectoryBuffer, offset: 0, index: 0)
+            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: trajectoryVertexCount)
         }
 
         encoder.endEncoding()

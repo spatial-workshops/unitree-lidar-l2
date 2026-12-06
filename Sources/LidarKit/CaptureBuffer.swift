@@ -61,7 +61,15 @@ public final class CaptureBuffer: @unchecked Sendable {
         }
     }
 
+    /// Extra consumer for every packet (e.g. a `HandheldMapper` while a handheld scan runs).
+    private var tap: (@Sendable (LidarPacket) -> Void)?
+
+    public func setTap(_ tap: (@Sendable (LidarPacket) -> Void)?) {
+        lock.withLock { self.tap = tap }
+    }
+
     public func ingest(_ packet: LidarPacket) {
+        if let tap = lock.withLock({ self.tap }) { tap(packet) }
         switch packet {
         case .points(let p):
             // Do the trigonometry outside the lock.
