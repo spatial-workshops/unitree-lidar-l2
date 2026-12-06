@@ -15,6 +15,18 @@ final class LidarSession {
         case failed(String)
     }
 
+    /// What the Device section shows. Rounded so unchanged readings compare equal and don't
+    /// trigger SwiftUI updates.
+    struct DeviceInfo: Equatable {
+        var firmware: String?
+        var packetsPerSecond = 0
+        var pointsPerSecond = 0
+        var apdTemperature: Float?
+        var imuTemperature: Float?
+        var dirtyIndex: Float?
+        var acceleration: SIMD3<Float>?
+    }
+
     enum ScanMode: String, CaseIterable, Identifiable {
         case still = "Static"
         case handheld = "Handheld"
@@ -39,9 +51,9 @@ final class LidarSession {
     }
 
     private(set) var connectionState: ConnectionState = .disconnected
-    private(set) var stats = CaptureBuffer.Stats()
-    private(set) var packetsPerSecond: Double = 0
-    private(set) var pointsPerSecond: Double = 0
+    private(set) var device = DeviceInfo()
+    /// Waiting for data for more than a few seconds: show the connection checklist.
+    private(set) var showNoDataHint = false
     private(set) var lastError: String?
 
     // Scanning.
@@ -82,13 +94,12 @@ final class LidarSession {
     @ObservationIgnored private let capture = CaptureBuffer()
     @ObservationIgnored private var connection: LidarUDPConnection?
     @ObservationIgnored private var timer: Timer?
-    @ObservationIgnored private var liveRevision = -1
-    @ObservationIgnored private var hasFitLive = false
+    @ObservationIgnored private var lastSlowUpdate = Date.distantPast
+    @ObservationIgnored private var previewRevision = -1
     @ObservationIgnored private var connectedAt = Date()
     @ObservationIgnored private var scanStartedAt = Date()
     @ObservationIgnored private var lastNudge = Date()
     @ObservationIgnored private var mapper: HandheldMapper?
-    @ObservationIgnored private var lastPreviewAt = Date.distantPast
     @ObservationIgnored private var lastColorRangeAt = Date.distantPast
     @ObservationIgnored private var hasFitHandheld = false
     @ObservationIgnored private var lastRateSample: (time: Date, packets: Int, points: Int)?
@@ -108,9 +119,7 @@ final class LidarSession {
         switch connectionState {
         case .disconnected: "Not connected"
         case .waitingForData:
-            Date().timeIntervalSince(connectedAt) > 3
-                ? "No data yet — see the connection checklist"
-                : "Listening for the lidar…"
+            showNoDataHint ? "No data yet — see the connection checklist" : "Listening for the lidar…"
         case .streaming: "Streaming"
         case .failed(let message): message
         }
@@ -138,12 +147,12 @@ final class LidarSession {
         }
         connection = conn
         capture.reset()
-        liveRevision = -1
-        hasFitLive = false
         lastRateSample = nil
         connectedAt = Date()
         lastNudge = connectedAt
+        lastSlowUpdate = .distantPast
         connectionState = .waitingForData
+        showNoDataHint = false
 
         // The L2 starts spinning on power-up by default, but ask anyway in case it was
         // left in standby, and ask for its firmware version.
@@ -151,16 +160,17 @@ final class LidarSession {
         conn.requestVersion()
 
         startTimer()
-        if displaySource != .live { displaySource = .live }
+        displaySource = .live // (re)attaches the renderer to the live window
     }
 
     func disconnect() {
         if isScanning { finishScan() }
         connection?.stop()
         connection = nil
-        if case .failed = connectionState {} else { connectionState = .disconnected }
-        packetsPerSecond = 0
-        pointsPerSecond = 0
+        if case .failed = connectionState {} else { set(\.connectionState, .disconnected) }
+        set(\.device.packetsPerSecond, 0)
+        set(\.device.pointsPerSecond, 0)
+        set(\.showNoDataHint, false)
     }
 
     func startMotor() { connection?.startRotation() }
@@ -187,7 +197,7 @@ final class LidarSession {
             isScanning = true
             handheldStatus = HandheldOdometry.Status()
             hasFitHandheld = false
-            lastPreviewAt = .distantPast
+            previewRevision = -1
             lastColorRangeAt = .distantPast
             scan = nil
             scanTrajectory = []
@@ -226,22 +236,23 @@ final class LidarSession {
         displaySource = .scan // didSet refreshes the display and frames the cloud
     }
 
-    /// Handheld: push the in-progress map and trajectory to the viewer.
-    private func updateHandheldPreview(now: Date) {
+    /// Handheld: show the mapper's latest preview (built on its own queue; never blocks).
+    private func updateHandheldPreview(now: Date, slow: Bool) {
         guard let mapper else { return }
-        let snap = mapper.snapshot()
-        handheldStatus = snap.status
-        scanPointCount = snap.status.outputPoints
-        guard displaySource == .scan, now.timeIntervalSince(lastPreviewAt) > 0.4 else { return }
-        lastPreviewAt = now
-        let preview = mapper.previewPoints(maxPoints: 1_500_000)
-        let fit = !hasFitHandheld && preview.count > 20_000
+        if slow {
+            let snap = mapper.snapshot()
+            set(\.handheldStatus, snap.status)
+            set(\.scanPointCount, snap.status.outputPoints)
+            if displaySource == .scan { store.setTrajectory(snap.trajectory) }
+        }
+        guard displaySource == .scan, let preview = mapper.preview(ifNewerThan: previewRevision) else { return }
+        previewRevision = preview.revision
+        let fit = !hasFitHandheld && preview.points.count > 20_000
         if fit { hasFitHandheld = true }
-        let recolor = now.timeIntervalSince(lastColorRangeAt) > 2
+        let recolor = fit || now.timeIntervalSince(lastColorRangeAt) > 2
         if recolor { lastColorRangeAt = now }
-        store.replace(preview, fitView: fit, updateColorRanges: recolor)
-        store.setTrajectory(snap.trajectory)
-        displayedPointCount = preview.count
+        store.replace(preview.points, fitView: fit, updateColorRanges: recolor)
+        set(\.displayedPointCount, preview.points.count)
     }
 
     // MARK: Files
@@ -310,7 +321,7 @@ final class LidarSession {
         switch displaySource {
         case .scan:
             if mapper != nil { // handheld recording: the preview timer fills the view
-                lastPreviewAt = .distantPast
+                previewRevision = -1
                 hasFitHandheld = !fit
                 return
             }
@@ -320,75 +331,96 @@ final class LidarSession {
             displayedPointCount = points.count
         case .live:
             store.setTrajectory([])
-            liveRevision = -1
-            hasFitLive = !fit
-            pullLive()
+            // The renderer reads the capture buffer directly, at a capped rate.
+            store.showLive(capture, fitView: fit)
+            displayedPointCount = capture.liveCount
         }
-    }
-
-    private func pullLive() {
-        guard displaySource == .live, let snap = capture.liveSnapshot(ifNewerThan: liveRevision) else { return }
-        liveRevision = snap.revision
-        let shouldFit = !hasFitLive && snap.points.count > 20_000
-        if shouldFit { hasFitLive = true }
-        // Recompute colour ranges only occasionally so colours don't flicker.
-        store.replace(snap.points, fitView: shouldFit, updateColorRanges: shouldFit || store.count == 0)
-        displayedPointCount = snap.points.count
     }
 
     // MARK: Timer
 
     private func startTimer() {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 20.0, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 10.0, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
+        timer?.tolerance = 0.02
     }
 
+    /// Runs at 10 Hz while connected. Everything here is cheap, and observable state is only
+    /// written when it actually changes (see `set`), so SwiftUI does not re-render the
+    /// sidebar or the menus on every tick. Point data never passes through here in live mode.
     private func tick() {
         guard connection != nil else {
             timer?.invalidate()
             timer = nil
             return
         }
-        let s = capture.snapshotStats()
-        stats = s
-
         let now = Date()
-        if let last = lastRateSample {
-            let dt = now.timeIntervalSince(last.time)
-            if dt >= 1 {
-                packetsPerSecond = Double(s.pointPackets + s.imuPackets + s.otherPackets - last.packets) / dt
-                pointsPerSecond = Double(s.pointsReceived - last.points) / dt
-                lastRateSample = (now, s.pointPackets + s.imuPackets + s.otherPackets, s.pointsReceived)
+        let slow = now.timeIntervalSince(lastSlowUpdate) >= 0.5
+        if slow { lastSlowUpdate = now }
+
+        let lastPacketAt = capture.snapshotStats().lastPacketAt
+        if let lastPacketAt, now.timeIntervalSince(lastPacketAt) < 2 {
+            set(\.connectionState, .streaming)
+            set(\.showNoDataHint, false)
+        } else if connectionState == .streaming {
+            set(\.connectionState, .waitingForData)
+            set(\.showNoDataHint, true)
+        } else if connectionState == .waitingForData {
+            set(\.showNoDataHint, now.timeIntervalSince(connectedAt) > 3)
+            if now.timeIntervalSince(lastNudge) > 2 {
+                // Keep nudging the lidar while we wait (e.g. it is still booting).
+                lastNudge = now
+                connection?.startRotation()
+                connection?.requestVersion()
             }
-        } else {
-            lastRateSample = (now, s.pointPackets + s.imuPackets + s.otherPackets, s.pointsReceived)
         }
 
-        if let lastPacket = s.lastPacketAt, now.timeIntervalSince(lastPacket) < 2 {
-            connectionState = .streaming
-        } else if connectionState == .streaming {
-            connectionState = .waitingForData
-            connectedAt = now.addingTimeInterval(-10) // show the "no data" hint straight away
-        } else if connectionState == .waitingForData, now.timeIntervalSince(lastNudge) > 2 {
-            // Keep nudging the lidar while we wait (e.g. it is still booting).
-            lastNudge = now
-            connection?.startRotation()
-            connection?.requestVersion()
-        }
+        if slow { updateDeviceInfo(now: now) }
 
         if isScanning, mapper != nil {
-            updateHandheldPreview(now: now)
+            updateHandheldPreview(now: now, slow: slow)
         }
         if isScanning {
             let elapsed = now.timeIntervalSince(scanStartedAt)
-            scanProgress = min(elapsed / scanDuration, 1)
-            if mapper == nil { scanPointCount = capture.scanPointCount }
+            set(\.scanProgress, (min(elapsed / scanDuration, 1) * 100).rounded() / 100)
+            if slow, mapper == nil { set(\.scanPointCount, capture.scanPointCount) }
             if elapsed >= scanDuration { finishScan() }
         }
+        if slow, displaySource == .live { set(\.displayedPointCount, capture.liveCount) }
+    }
 
-        pullLive()
+    private func updateDeviceInfo(now: Date) {
+        let s = capture.snapshotStats()
+        var info = device
+        let packets = s.pointPackets + s.imuPackets + s.otherPackets
+        if let last = lastRateSample {
+            let dt = now.timeIntervalSince(last.time)
+            if dt >= 1 {
+                info.packetsPerSecond = Int((Double(packets - last.packets) / dt).rounded())
+                info.pointsPerSecond = Int((Double(s.pointsReceived - last.points) / dt).rounded())
+                lastRateSample = (now, packets, s.pointsReceived)
+            }
+        } else {
+            lastRateSample = (now, packets, s.pointsReceived)
+        }
+        info.firmware = s.version.map { "\($0.softwareString) (hw \($0.hardwareString))" }
+        func round(_ v: Float, _ step: Float) -> Float { (v / step).rounded() * step }
+        info.apdTemperature = s.state.map { round($0.apdTemperature, 0.1) }
+        info.imuTemperature = s.state.map { round($0.imuTemperature, 0.1) }
+        info.dirtyIndex = s.state.map { round($0.dirtyIndex, 0.001) }
+        info.acceleration = s.imu.map { a in
+            let v = a.linearAcceleration
+            return SIMD3(round(v.x, 0.05), round(v.y, 0.05), round(v.z, 0.05))
+        }
+        set(\.device, info)
+    }
+
+    /// Writes an observable property only if the value changed. With `@Observable`, every
+    /// write notifies observers, even when the value is identical.
+    private func set<T: Equatable>(_ keyPath: ReferenceWritableKeyPath<LidarSession, T>, _ value: T) {
+        if self[keyPath: keyPath] != value { self[keyPath: keyPath] = value }
     }
 
     // MARK: Helpers

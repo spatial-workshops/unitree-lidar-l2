@@ -9,6 +9,8 @@ struct RenderSettings: Equatable {
     var showGrid = true
     var showAxes = true
     var showTrajectory = true
+    /// While orbiting/panning, clouds larger than this draw every Nth point to stay fluid.
+    var interactivePointBudget = 2_000_000
     var background = SIMD3<Double>(0.06, 0.06, 0.08)
 }
 
@@ -18,6 +20,8 @@ private struct Uniforms {
     var colorField: UInt32
     var rangeMin: Float
     var rangeMax: Float
+    /// Draw every `stride`-th point (level of detail while interacting).
+    var stride: UInt32
 }
 
 private struct LineVertex {
@@ -29,8 +33,23 @@ private struct LineVertex {
 final class PointCloudRenderer: NSObject, MTKViewDelegate {
     let device: MTLDevice
     let store: PointCloudStore
-    var camera = OrbitCamera()
-    var settings = RenderSettings()
+    var camera = OrbitCamera() { didSet { needsRedraw = true } }
+    var settings = RenderSettings() { didSet { if settings != oldValue { needsRedraw = true } } }
+
+    /// Frames are only rendered when something changed; the last frame stays on screen.
+    private var needsRedraw = true
+    private var lastInteraction: CFTimeInterval = 0
+    private var lastStride = 1
+
+    // Live mode: points are copied straight from the capture buffer into a small pool of
+    // reusable GPU buffers, at most `liveUploadRate` times per second.
+    private var liveSource: CaptureBuffer?
+    private var livePool: [MTLBuffer] = []
+    private var livePoolIndex = 0
+    private var seenLiveRevision = -1
+    private var lastLiveUpload: CFTimeInterval = 0
+    private var liveFitPending = false
+    private let liveUploadRate: Double = 15
 
     private let queue: MTLCommandQueue
     private let pointPipeline: MTLRenderPipelineState
@@ -126,8 +145,23 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
         axesBuffer = device.makeBuffer(bytes: verts, length: verts.count * MemoryLayout<LineVertex>.stride)
     }
 
+    func setNeedsRedraw() {
+        needsRedraw = true
+    }
+
+    /// Call on every mouse/trackpad camera interaction.
+    func noteInteraction() {
+        lastInteraction = CACurrentMediaTime()
+    }
+
+    private var currentPoints: UnsafeBufferPointer<LidarPoint>? {
+        guard let pointBuffer, pointCount > 0 else { return nil }
+        return UnsafeBufferPointer(start: pointBuffer.contents().bindMemory(to: LidarPoint.self, capacity: pointCount),
+                                   count: pointCount)
+    }
+
     func resetView() {
-        guard let snap = store.snapshot(ifNewerThan: -2), let b = snap.bounds ?? PointCloud.bounds(of: snap.points) else {
+        guard let points = currentPoints, let b = PointCloud.bounds(of: points) else {
             camera = OrbitCamera()
             return
         }
@@ -138,25 +172,68 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
         camera.fit(b.center, radius: b.radius)
     }
 
-    private func uploadIfNeeded() {
-        guard let snap = store.snapshot(ifNewerThan: seenRevision) else { return }
-        seenRevision = snap.revision
-        colorRanges = snap.colorRanges
-        pointCount = snap.points.count
-        if pointCount > 0 {
-            // A fresh buffer per update, so we never overwrite memory the GPU may still be
-            // reading for the previous frame. Updates happen at most ~20x per second.
-            pointBuffer = snap.points.withUnsafeBytes { raw in
-                device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)
+    private func uploadIfNeeded(now: CFTimeInterval) {
+        if let snap = store.snapshot(ifNewerThan: seenRevision) {
+            seenRevision = snap.revision
+            needsRedraw = true
+            liveSource = snap.liveSource
+            if let live = liveSource {
+                seenLiveRevision = -1
+                colorRanges = [:] // recomputed from the first live upload
+                lastLiveUpload = 0
+                if snap.fitRevision != seenFitRevision {
+                    seenFitRevision = snap.fitRevision
+                    liveFitPending = true
+                }
+                if livePool.first.map({ $0.length < live.livePointCapacity * MemoryLayout<LidarPoint>.stride }) ?? true {
+                    let length = live.livePointCapacity * MemoryLayout<LidarPoint>.stride
+                    livePool = (0..<3).compactMap { _ in device.makeBuffer(length: length, options: .storageModeShared) }
+                }
+            } else {
+                colorRanges = snap.colorRanges
+                pointCount = snap.points.count
+                if pointCount > 0 {
+                    // A fresh buffer per static update, so we never overwrite memory the GPU
+                    // may still be reading for the previous frame.
+                    pointBuffer = snap.points.withUnsafeBytes { raw in
+                        device.makeBuffer(bytes: raw.baseAddress!, length: raw.count, options: .storageModeShared)
+                    }
+                    if pointBuffer == nil { pointCount = 0 }
+                } else {
+                    pointBuffer = nil
+                }
+                if snap.fitRevision != seenFitRevision {
+                    seenFitRevision = snap.fitRevision
+                    if let b = snap.bounds {
+                        camera.fit(b.center, radius: b.radius)
+                    }
+                }
             }
-            if pointBuffer == nil { pointCount = 0 }
-        } else {
-            pointBuffer = nil
         }
-        if snap.fitRevision != seenFitRevision {
-            seenFitRevision = snap.fitRevision
-            if let b = snap.bounds {
-                camera.fit(b.center, radius: b.radius)
+
+        // Live window: copy into the next pooled buffer (round-robin, so the GPU can still be
+        // reading the previous ones).
+        if let live = liveSource, !livePool.isEmpty, now - lastLiveUpload >= 1 / liveUploadRate,
+           live.liveRevision != seenLiveRevision {
+            lastLiveUpload = now
+            let buffer = livePool[livePoolIndex]
+            livePoolIndex = (livePoolIndex + 1) % livePool.count
+            let (n, revision) = live.copyLive(into: buffer.contents(), capacity: live.livePointCapacity)
+            seenLiveRevision = revision
+            pointBuffer = buffer
+            pointCount = n
+            needsRedraw = true
+            if (liveFitPending && n > 20_000) || colorRanges.isEmpty, let points = currentPoints {
+                var ranges: [ColorField: ClosedRange<Float>] = [:]
+                for field in ColorField.allCases {
+                    ranges[field] = PointCloudStatistics.range(of: field, in: points, sampleSize: 20_000)
+                }
+                ranges[.intensity] = 0...max(ranges[.intensity]!.upperBound, 1)
+                colorRanges = ranges
+                if liveFitPending, n > 20_000, let b = PointCloud.bounds(of: points) {
+                    camera.fit(b.center, radius: b.radius)
+                    liveFitPending = false
+                }
             }
         }
     }
@@ -167,6 +244,7 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
         guard traj.path.count >= 1 else {
             trajectoryBuffer = nil
             trajectoryVertexCount = 0
+            needsRedraw = true
             return
         }
         let color = SIMD4<Float>(1, 0.85, 0.1, 1)
@@ -186,16 +264,31 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
             verts.append(LineVertex(position: SIMD4(p + d, 1), color: marker))
         }
         trajectoryVertexCount = verts.count
+        needsRedraw = true
         trajectoryBuffer = device.makeBuffer(bytes: verts, length: verts.count * MemoryLayout<LineVertex>.stride)
     }
 
     // MARK: MTKViewDelegate
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        needsRedraw = true
+    }
 
     func draw(in view: MTKView) {
-        uploadIfNeeded()
+        let now = CACurrentMediaTime()
+        uploadIfNeeded(now: now)
         uploadTrajectoryIfNeeded()
+
+        // Level of detail: thin out big clouds while the camera is being dragged, then draw
+        // everything again once the interaction stops.
+        let interacting = now - lastInteraction < 0.25
+        var stride = 1
+        if interacting, pointCount > settings.interactivePointBudget, settings.interactivePointBudget > 0 {
+            stride = (pointCount + settings.interactivePointBudget - 1) / settings.interactivePointBudget
+        }
+        guard needsRedraw || stride != lastStride else { return }
+        needsRedraw = false
+        lastStride = stride
 
         let bg = settings.background
         view.clearColor = MTLClearColor(red: bg.x, green: bg.y, blue: bg.z, alpha: 1)
@@ -213,7 +306,8 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
 
         var uniforms = Uniforms(mvp: mvp, pointSize: settings.pointSize * scale,
                                 colorField: UInt32(settings.colorField.rawValue),
-                                rangeMin: range.lowerBound, rangeMax: range.upperBound)
+                                rangeMin: range.lowerBound, rangeMax: range.upperBound,
+                                stride: UInt32(stride))
 
         encoder.setDepthStencilState(depthState)
 
@@ -222,7 +316,7 @@ final class PointCloudRenderer: NSObject, MTKViewDelegate {
             encoder.setRenderPipelineState(pointPipeline)
             encoder.setVertexBuffer(pointBuffer, offset: 0, index: 0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-            encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: pointCount)
+            encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: pointCount / stride)
         }
 
         // Grid & axes.

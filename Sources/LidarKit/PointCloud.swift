@@ -48,7 +48,7 @@ public struct PointCloud: Sendable {
 
     public var bounds: BoundingBox? { Self.bounds(of: points) }
 
-    public static func bounds(of points: [LidarPoint]) -> BoundingBox? {
+    public static func bounds<C: Collection>(of points: C) -> BoundingBox? where C.Element == LidarPoint {
         guard let first = points.first else { return nil }
         var lo = first.position, hi = first.position
         for p in points {
@@ -88,15 +88,16 @@ public enum ColorField: Int, CaseIterable, Identifiable, Sendable {
 public enum PointCloudStatistics {
     /// Robust (percentile-clipped) value range of a field, estimated from a sample so it
     /// stays cheap on clouds with millions of points.
-    public static func range(of field: ColorField, in points: [LidarPoint],
+    public static func range<C: RandomAccessCollection>(of field: ColorField, in points: C,
                              lowerPercentile: Double = 0.02, upperPercentile: Double = 0.98,
-                             sampleSize: Int = 50_000) -> ClosedRange<Float> {
+                             sampleSize: Int = 50_000) -> ClosedRange<Float>
+        where C.Element == LidarPoint, C.Index == Int {
         guard !points.isEmpty else { return 0...1 }
         let stride = Swift.max(1, points.count / sampleSize)
         var values = [Float]()
         values.reserveCapacity(points.count / stride + 1)
-        var i = 0
-        while i < points.count {
+        var i = points.startIndex
+        while i < points.endIndex {
             let v = field.value(of: points[i])
             if v.isFinite { values.append(v) }
             i += stride

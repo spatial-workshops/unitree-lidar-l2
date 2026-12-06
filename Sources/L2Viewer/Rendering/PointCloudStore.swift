@@ -10,6 +10,7 @@ final class PointCloudStore: @unchecked Sendable {
     private var colorRanges: [ColorField: ClosedRange<Float>] = [:]
     private(set) var revision = 0
     private var fitRevision = 0
+    private var liveSource: CaptureBuffer?
 
     var count: Int { lock.withLock { points.count } }
 
@@ -25,11 +26,23 @@ final class PointCloudStore: @unchecked Sendable {
         let newBounds = fitView ? PointCloud.bounds(of: newPoints) : nil
         lock.withLock {
             points = newPoints
+            liveSource = nil
             if updateColorRanges { colorRanges = ranges }
             if fitView {
                 bounds = newBounds
                 fitRevision += 1
             }
+            revision += 1
+        }
+    }
+
+    /// Shows the capture buffer's live window. The renderer copies it straight into GPU
+    /// memory at a capped rate, so no point arrays pass through the main thread.
+    func showLive(_ source: CaptureBuffer, fitView: Bool) {
+        lock.withLock {
+            points = []
+            liveSource = source
+            if fitView { fitRevision += 1 }
             revision += 1
         }
     }
@@ -58,13 +71,14 @@ final class PointCloudStore: @unchecked Sendable {
         var fitRevision: Int
         var bounds: BoundingBox?
         var colorRanges: [ColorField: ClosedRange<Float>]
+        var liveSource: CaptureBuffer?
     }
 
     func snapshot(ifNewerThan seen: Int) -> Snapshot? {
         lock.withLock {
             guard revision != seen else { return nil }
             return Snapshot(points: points, revision: revision, fitRevision: fitRevision,
-                            bounds: bounds, colorRanges: colorRanges)
+                            bounds: bounds, colorRanges: colorRanges, liveSource: liveSource)
         }
     }
 }

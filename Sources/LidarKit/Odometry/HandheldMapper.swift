@@ -22,6 +22,14 @@ public final class HandheldMapper: @unchecked Sendable {
     private var finished = false
     private var published = Snapshot(status: .init(), trajectory: [])
 
+    // Decimated copy of the registered cloud, rebuilt on the mapper queue (never on main).
+    private var preview: [LidarPoint] = []
+    private var previewRevision = 0
+    private var lastPreviewBuild = Date.distantPast
+    /// Most points the live preview carries; more than this only costs upload bandwidth.
+    public var maxPreviewPoints = 1_500_000
+    public var previewInterval: TimeInterval = 0.5
+
     private let queue = DispatchQueue(label: "L2 handheld mapper", qos: .userInitiated)
     private let odometry: HandheldOdometry // only touched on `queue`
     private let startedAt = Date()
@@ -54,14 +62,12 @@ public final class HandheldMapper: @unchecked Sendable {
 
     public func snapshot() -> Snapshot { lock.withLock { published } }
 
-    /// A copy of the registered cloud, decimated to at most `maxPoints` (for live preview).
-    /// Blocks while a frame is being processed.
-    public func previewPoints(maxPoints: Int) -> [LidarPoint] {
-        queue.sync {
-            let all = odometry.output
-            guard all.count > maxPoints, maxPoints > 0 else { return all }
-            let step = Double(all.count) / Double(maxPoints)
-            return (0..<maxPoints).map { all[Int(Double($0) * step)] }
+    /// The latest decimated preview of the registered cloud, if newer than `revision`.
+    /// Never blocks on frame processing.
+    public func preview(ifNewerThan revision: Int) -> (points: [LidarPoint], revision: Int)? {
+        lock.withLock {
+            guard previewRevision != revision else { return nil }
+            return (preview, previewRevision)
         }
     }
 
@@ -92,8 +98,28 @@ public final class HandheldMapper: @unchecked Sendable {
             drainInbox()
             odometry.process()
             let snap = Snapshot(status: odometry.status, trajectory: odometry.trajectory)
-            lock.withLock { published = snap }
+            var newPreview: [LidarPoint]?
+            if Date().timeIntervalSince(lastPreviewBuild) >= previewInterval {
+                lastPreviewBuild = Date()
+                newPreview = decimated(odometry.output, maxPoints: maxPreviewPoints)
+            }
+            lock.withLock {
+                published = snap
+                if let newPreview {
+                    preview = newPreview
+                    previewRevision += 1
+                }
+            }
         }
+    }
+
+    private func decimated(_ all: [LidarPoint], maxPoints: Int) -> [LidarPoint] {
+        guard all.count > maxPoints, maxPoints > 0 else { return all }
+        let step = Double(all.count) / Double(maxPoints)
+        var out = [LidarPoint]()
+        out.reserveCapacity(maxPoints)
+        for i in 0..<maxPoints { out.append(all[Int(Double(i) * step)]) }
+        return out
     }
 
     private func drainInbox() {

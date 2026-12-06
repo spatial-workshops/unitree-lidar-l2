@@ -47,7 +47,7 @@ public final class HandheldOdometry {
         case tracking
     }
 
-    public struct Status: Sendable {
+    public struct Status: Sendable, Equatable {
         public var phase: Phase = .initializing
         public var framesProcessed = 0
         public var framesDegraded = 0

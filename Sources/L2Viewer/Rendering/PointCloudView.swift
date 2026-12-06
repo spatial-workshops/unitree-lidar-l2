@@ -37,7 +37,9 @@ struct PointCloudView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         guard let view = nsView as? OrbitMTKView else { return }
-        view.renderer?.settings = settings
+        if let renderer = view.renderer, renderer.settings != settings {
+            renderer.settings = settings
+        }
         controller.view = view
     }
 }
@@ -61,8 +63,19 @@ final class OrbitMTKView: MTKView {
         }
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        renderer?.setNeedsRedraw()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        renderer?.setNeedsRedraw()
+    }
+
     override func mouseDragged(with event: NSEvent) {
         guard let renderer else { return }
+        renderer.noteInteraction()
         if event.modifierFlags.contains(.option) || event.modifierFlags.contains(.shift) {
             renderer.camera.pan(dx: Float(event.deltaX), dy: Float(event.deltaY), viewHeight: Float(bounds.height))
         } else {
@@ -71,6 +84,7 @@ final class OrbitMTKView: MTKView {
     }
 
     override func rightMouseDragged(with event: NSEvent) {
+        renderer?.noteInteraction()
         renderer?.camera.pan(dx: Float(event.deltaX), dy: Float(event.deltaY), viewHeight: Float(bounds.height))
     }
 
@@ -80,6 +94,7 @@ final class OrbitMTKView: MTKView {
 
     override func scrollWheel(with event: NSEvent) {
         guard let renderer else { return }
+        renderer.noteInteraction()
         if event.modifierFlags.contains(.shift) {
             // Shift + two-finger scroll pans.
             renderer.camera.pan(dx: Float(-event.scrollingDeltaX), dy: Float(-event.scrollingDeltaY),
@@ -91,6 +106,7 @@ final class OrbitMTKView: MTKView {
     }
 
     override func magnify(with event: NSEvent) {
+        renderer?.noteInteraction()
         renderer?.camera.zoom(factor: Float(1 / max(1 + event.magnification, 0.1)))
     }
 

@@ -46,7 +46,11 @@ public final class CaptureBuffer: @unchecked Sendable {
         }
     }
 
+    /// Size of the live window, in points.
+    public let livePointCapacity: Int
+
     public init(livePointCapacity: Int = 200_000, maxScanPoints: Int = 30_000_000) {
+        self.livePointCapacity = livePointCapacity
         ring = [LidarPoint](repeating: LidarPoint(x: 0, y: 0, z: 0, intensity: 0), count: livePointCapacity)
         self.maxScanPoints = maxScanPoints
     }
@@ -114,6 +118,22 @@ public final class CaptureBuffer: @unchecked Sendable {
         lock.withLock {
             guard ringRevision != revision else { return nil }
             return (Array(ring[0..<ringCount]), ringRevision)
+        }
+    }
+
+    /// Changes whenever new live points arrive (cheap to poll).
+    public var liveRevision: Int { lock.withLock { ringRevision } }
+    public var liveCount: Int { lock.withLock { ringCount } }
+
+    /// Copies the live window straight into `destination` (e.g. a Metal buffer), avoiding
+    /// intermediate arrays. Returns the number of points copied and the revision.
+    public func copyLive(into destination: UnsafeMutableRawPointer, capacity: Int) -> (count: Int, revision: Int) {
+        lock.withLock {
+            let n = min(ringCount, capacity)
+            ring.withUnsafeBytes { src in
+                destination.copyMemory(from: src.baseAddress!, byteCount: n * MemoryLayout<LidarPoint>.stride)
+            }
+            return (n, ringRevision)
         }
     }
 

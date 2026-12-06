@@ -55,19 +55,25 @@ private struct Sidebar: View {
     @Bindable var session: LidarSession
 
     var body: some View {
+        // Each section is its own view so SwiftUI only re-renders the section whose data
+        // changed (e.g. telemetry updates touch the Device section only).
         Form {
-            connectionSection
-            deviceSection
-            scanSection
-            displaySection
-            filesSection
+            ConnectionSection(session: session)
+            DeviceSection(session: session)
+            ScanSection(session: session)
+            DisplaySection(session: session)
+            FilesSection(session: session)
         }
         .formStyle(.grouped)
     }
+}
 
-    // MARK: Sections
+// MARK: - Sidebar sections
 
-    private var connectionSection: some View {
+private struct ConnectionSection: View {
+    @Bindable var session: LidarSession
+
+    var body: some View {
         Section("Connection") {
             TextField("Lidar IP", text: $session.lidarIP)
                 .disabled(session.isConnected)
@@ -108,20 +114,28 @@ private struct Sidebar: View {
         }
         return Circle().fill(color).frame(width: 9, height: 9)
     }
+}
 
-    private var deviceSection: some View {
+private struct DeviceSection: View {
+    @Bindable var session: LidarSession
+
+    var body: some View {
         Section("Device") {
-            let s = session.stats
-            LabeledContent("Firmware", value: s.version.map { "\($0.softwareString) (hw \($0.hardwareString))" } ?? "—")
-            LabeledContent("Packets / s", value: session.isConnected ? String(format: "%.0f", session.packetsPerSecond) : "—")
-            LabeledContent("Points / s", value: session.isConnected ? String(format: "%.0f", session.pointsPerSecond) : "—")
-            if let state = s.state {
-                LabeledContent("APD temperature", value: String(format: "%.1f °C", state.apdTemperature))
-                LabeledContent("IMU temperature", value: String(format: "%.1f °C", state.imuTemperature))
-                LabeledContent("Dirty index", value: String(format: "%.3f", state.dirtyIndex))
+            let d = session.device
+            let live = session.isConnected
+            LabeledContent("Firmware", value: d.firmware ?? "—")
+            LabeledContent("Packets / s", value: live ? "\(d.packetsPerSecond)" : "—")
+            LabeledContent("Points / s", value: live ? d.pointsPerSecond.formatted() : "—")
+            if let t = d.apdTemperature {
+                LabeledContent("APD temperature", value: String(format: "%.1f °C", t))
             }
-            if let imu = s.imu {
-                let a = imu.linearAcceleration
+            if let t = d.imuTemperature {
+                LabeledContent("IMU temperature", value: String(format: "%.1f °C", t))
+            }
+            if let dirty = d.dirtyIndex {
+                LabeledContent("Dirty index", value: String(format: "%.3f", dirty))
+            }
+            if let a = d.acceleration {
                 LabeledContent("Accel (m/s²)", value: String(format: "%.2f, %.2f, %.2f", a.x, a.y, a.z))
             }
             HStack {
@@ -131,8 +145,12 @@ private struct Sidebar: View {
             .disabled(!session.isConnected)
         }
     }
+}
 
-    private var scanSection: some View {
+private struct ScanSection: View {
+    @Bindable var session: LidarSession
+
+    var body: some View {
         Section("Scan") {
             Picker("Mode", selection: $session.scanMode) {
                 ForEach(LidarSession.ScanMode.allCases) { Text($0.rawValue).tag($0) }
@@ -206,8 +224,12 @@ private struct Sidebar: View {
             }
         }
     }
+}
 
-    private var displaySection: some View {
+private struct DisplaySection: View {
+    @Bindable var session: LidarSession
+
+    var body: some View {
         Section("Display") {
             Picker("Colour by", selection: $session.settings.colorField) {
                 ForEach(ColorField.allCases) { Text($0.title).tag($0) }
@@ -230,8 +252,12 @@ private struct Sidebar: View {
             }
         }
     }
+}
 
-    private var filesSection: some View {
+private struct FilesSection: View {
+    @Bindable var session: LidarSession
+
+    var body: some View {
         Section("Files") {
             Button("Open PLY…") { session.openPLY() }
             Button("Load Demo Cloud") { session.loadDemo() }

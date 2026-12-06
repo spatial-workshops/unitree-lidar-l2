@@ -12,6 +12,7 @@ struct Uniforms {
     uint colorField;   // 0 = height (z), 1 = distance, 2 = intensity
     float rangeMin;
     float rangeMax;
+    uint stride;       // draw every stride-th point (level of detail)
 };
 
 struct PointOut {
@@ -39,7 +40,7 @@ static float3 turbo(float x) {
 vertex PointOut point_vertex(uint vid [[vertex_id]],
                              const device float4 *points [[buffer(0)]],
                              constant Uniforms &u [[buffer(1)]]) {
-    float4 p = points[vid];
+    float4 p = points[vid * u.stride];
     float value;
     if (u.colorField == 1) {
         value = length(p.xyz);
