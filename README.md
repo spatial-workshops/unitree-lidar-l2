@@ -7,7 +7,9 @@ The first version does the following:
 
 - connects to the L2 over Ethernet (UDP), with no ROS and no Unitree C++ SDK needed
 - shows a live preview of the incoming points
-- runs a timed **scan**: it collects every point for 5–60 s while the lidar stays still
+- runs a timed **static scan**: it collects every point for 5–60 s while the lidar stays still
+- runs a **handheld scan** with motion correction: you walk around holding the lidar, and the
+  app uses its gyro and scan matching to build one consistent, level point cloud (see §4)
 - shows the cloud in an orbitable 3D view with **rainbow false colour** by height, distance or intensity
 - exports scans to **PLY**, which CloudCompare, MeshLab, Open3D and Blender can open, and re-opens PLY files
 - includes `l2probe`, a command-line tool for testing the connection without the GUI
@@ -141,7 +143,43 @@ mounting face, **+X points away from the cable outlet**, +Y is 90° counter‑cl
 
 ---
 
-## 4. Troubleshooting
+## 4. Handheld scanning (motion correction)
+
+Choose **Mode › Handheld** in the *Scan* section, pick a maximum duration and click **Start Scan**.
+
+1. **Hold the lidar still for about 1 second** ("Hold still — calibrating…"). The app measures
+   gravity, so the map comes out level with +Z up, and the gyro's bias.
+2. **Walk slowly** and keep the lidar fairly level. The map builds up live, and the sensor's
+   path is drawn in yellow. Click **Finish** when you're done.
+3. The finished cloud and path can be exported with **Export PLY…** and **Export Trajectory CSV…**.
+
+How it works (`Sources/LidarKit/Odometry/`):
+
+| Step | What happens |
+|---|---|
+| Timestamps | Every point gets its own time (packet stamp + per-sample time step). IMU samples use the same lidar clock. |
+| Gyro integration | Angular rate minus the estimated bias is integrated into an orientation history (`GyroIntegrator`). |
+| Deskew | Points are collected in 0.1 s frames. Each point is rotated (and shifted by the predicted velocity) into the sensor pose at the end of its frame. This removes the "smear" caused by moving during the sweep. |
+| Prediction | The next pose comes from the gyro rotation plus a constant-velocity translation. |
+| Registration | Robust point-to-point ICP (Gauss-Newton on SE(3), Geman-McClure kernel, adaptive threshold, KISS-ICP style) against a voxel map corrects the drift. The IMU alone cannot measure position. |
+| Mapping | Registered frames are added to the voxel map (for tracking) and to the full-resolution output cloud. |
+
+**Limits of this first version.** Translation comes only from scan matching, so tracking can
+slip:
+- in geometrically featureless places (long blank corridors, open fields)
+- when you turn very fast
+
+The sidebar shows *frames not registered* when this happens. The accelerometer is used only for
+initial levelling. There is no loop closure, so expect a few centimetres of drift on long walks.
+Turning off *Use IMU* gives lidar-only tracking, which is useful as a comparison.
+
+`Tests/LidarKitTests/HandheldOdometryTests.swift` checks the pipeline end to end. It ray-casts a
+simulated room, from a sensor waved along a known path with a biased gyro, and asserts that the
+recovered path and the map sharpness stay within a few centimetres.
+
+---
+
+## 5. Troubleshooting
 
 | Symptom | Fix |
 |---|---|
@@ -153,7 +191,7 @@ mounting face, **+X points away from the cable outlet**, +Y is 90° counter‑cl
 
 ---
 
-## 5. Project layout
+## 6. Project layout
 
 ```
 Package.swift                 SwiftPM manifest (macOS 15+)
@@ -165,6 +203,8 @@ Sources/LidarKit/             Device + data layer (Foundation only, reusable)
   PointCloud.swift            Point / cloud types, bounds, colour-range statistics
   PLY.swift                   PLY export / import
   DemoScene.swift             Synthetic test cloud
+  Odometry/                   Handheld motion correction: gyro integration, voxel map,
+                              ICP, HandheldOdometry (core), HandheldMapper (live/threaded)
 Sources/L2Viewer/             SwiftUI app
   L2ViewerApp.swift           App entry, menus
   LidarSession.swift          App model (connection, scan, files)
@@ -174,13 +214,23 @@ Sources/l2probe/              Command-line connection tester
 Tests/LidarKitTests/          Unit tests for protocol + PLY
 Resources/Info.plist          App bundle Info.plist template
 scripts/                      build / run / probe / test / clean
+.github/workflows/macos.yml   CI: build, test and bundle on a macOS 15 runner
 docs/protocol.md              Notes on the L2 packet format
 ```
 
-## 6. Ideas for next iterations
+## 7. Continuous integration
 
-- IMU‑based motion compensation and handheld mapping (for example feed the points and IMU into a
-  LiDAR‑inertial odometry such as Unitree's `point_lio_unilidar`)
+Every push runs `.github/workflows/macos.yml` on GitHub's `macos-15` runner. It does a debug
+build of every target, runs the unit tests in release mode, builds the `.app` bundle, and
+uploads it with `l2probe` as a downloadable artifact (*Actions › run › Artifacts*). Compiler
+errors and test failures appear as annotations on the commit. The odometry test also posts its
+accuracy and timing as a notice.
+
+## 8. Ideas for next iterations
+
+- Tighter LiDAR-inertial fusion (an error-state Kalman filter using the accelerometer too) and
+  loop closure for long walks
+- Record raw packets during a handheld scan, so it can be reprocessed with different settings
 - Voxel down‑sampling, outlier removal, ground‑plane fitting and measurements
 - Recording and playback of raw packet streams
 - Work‑mode configuration (wide 192° FOV, 2D mode, power‑on standby) and IP configuration from the app

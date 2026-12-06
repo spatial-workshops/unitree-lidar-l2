@@ -142,12 +142,15 @@ public final class HandheldOdometry {
 
         var gravityBody = SIMD3<Float>(0, 0, 1)
         if config.useIMU, !initIMU.isEmpty {
+            // Only samples inside the hold-still window (if the clocks agree).
+            let window = initIMU.filter { $0.time >= first.time - 0.1 && $0.time <= last.time }
+            let still = window.count >= 10 ? window : initIMU
             var gSum = SIMD3<Float>(repeating: 0), aSum = SIMD3<Float>(repeating: 0)
-            for s in initIMU {
+            for s in still {
                 gSum += s.gyro
                 aSum += s.accel
             }
-            let n = Float(initIMU.count)
+            let n = Float(still.count)
             gyro.bias = gSum / n
             if simd_length(aSum) > 0 { gravityBody = simd_normalize(aSum / n) }
             for s in initIMU.sorted(by: { $0.time < $1.time }) { gyro.add(s) }

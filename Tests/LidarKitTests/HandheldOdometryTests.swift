@@ -8,7 +8,7 @@ import XCTest
 final class HandheldOdometryTests: XCTestCase {
     func testTracksSimulatedHandheldMotion() throws {
         let sim = HandheldSimulator()
-        let data = sim.generate(duration: 6, pointsPerSecond: 40_000)
+        let data = sim.generate(duration: 6, pointsPerSecond: 64_000)
 
         let start = Date()
         let odometry = HandheldOdometry()

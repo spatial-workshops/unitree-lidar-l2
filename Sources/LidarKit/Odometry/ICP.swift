@@ -21,33 +21,45 @@ enum ICP {
         var rmse: Float = 0
         var iteration = 0
 
+        // Split the correspondence search across cores; each chunk owns its accumulator.
+        let chunkCount = min(ProcessInfo.processInfo.activeProcessorCount, max(1, source.count / 256))
+        let chunkSize = (source.count + chunkCount - 1) / max(chunkCount, 1)
+        let accumulators = (0..<chunkCount).map { _ in Accumulator() }
+
         while iteration < maxIterations {
             iteration += 1
+            let R = simd_float3x3(pose.rotation)
+            let t = pose.translation
+
+            DispatchQueue.concurrentPerform(iterations: chunkCount) { c in
+                let acc = accumulators[c]
+                acc.reset()
+                let lo = c * chunkSize, hi = min(lo + chunkSize, source.count)
+                guard lo < hi else { return }
+                for i in lo..<hi {
+                    let w = R * source[i] + t
+                    guard let match = map.nearest(to: w), match.distanceSquared < maxD2 else { continue }
+                    let r = w - match.point
+                    let r2 = match.distanceSquared
+                    let weight = Double(k2 / ((kernel + r2) * (kernel + r2)))
+                    acc.n += 1
+                    acc.sumSq += Double(r2)
+                    // Rows of the 3x6 Jacobian d r / d(v, ω) = [ I | -[w]x ].
+                    accumulate(&acc.H, &acc.g, axis: 0, rot: SIMD3(0, w.z, -w.y), residual: r.x, weight: weight)
+                    accumulate(&acc.H, &acc.g, axis: 1, rot: SIMD3(-w.z, 0, w.x), residual: r.y, weight: weight)
+                    accumulate(&acc.H, &acc.g, axis: 2, rot: SIMD3(w.y, -w.x, 0), residual: r.z, weight: weight)
+                }
+            }
+
             var H = [Double](repeating: 0, count: 36)
             var g = [Double](repeating: 0, count: 6)
             var n = 0
             var sumSq: Double = 0
-
-            let R = simd_float3x3(pose.rotation)
-            let t = pose.translation
-            for p in source {
-                let w = R * p + t
-                guard let match = map.nearest(to: w), match.distanceSquared < maxD2 else { continue }
-                let r = w - match.point
-                let r2 = match.distanceSquared
-                let weight = Double(k2 / ((kernel + r2) * (kernel + r2)))
-                n += 1
-                sumSq += Double(r2)
-
-                // Rows of the 3x6 Jacobian d r / d(v, ω) = [ I | -[w]x ].
-                let rows: (SIMD3<Float>, SIMD3<Float>, SIMD3<Float>) = (
-                    SIMD3(0, w.z, -w.y),
-                    SIMD3(-w.z, 0, w.x),
-                    SIMD3(w.y, -w.x, 0)
-                )
-                accumulate(&H, &g, axis: 0, rot: rows.0, residual: r.x, weight: weight)
-                accumulate(&H, &g, axis: 1, rot: rows.1, residual: r.y, weight: weight)
-                accumulate(&H, &g, axis: 2, rot: rows.2, residual: r.z, weight: weight)
+            for acc in accumulators {
+                for k in 0..<36 { H[k] += acc.H[k] }
+                for k in 0..<6 { g[k] += acc.g[k] }
+                n += acc.n
+                sumSq += acc.sumSq
             }
 
             correspondences = n
@@ -62,6 +74,21 @@ enum ICP {
             if simd_length(v) + simd_length(omega) < convergence { break }
         }
         return Result(pose: pose, correspondences: correspondences, iterations: iteration, rmse: rmse)
+    }
+
+    /// Per-thread normal-equation accumulator.
+    private final class Accumulator: @unchecked Sendable {
+        var H = [Double](repeating: 0, count: 36)
+        var g = [Double](repeating: 0, count: 6)
+        var n = 0
+        var sumSq: Double = 0
+
+        func reset() {
+            for k in 0..<36 { H[k] = 0 }
+            for k in 0..<6 { g[k] = 0 }
+            n = 0
+            sumSq = 0
+        }
     }
 
     @inline(__always)
